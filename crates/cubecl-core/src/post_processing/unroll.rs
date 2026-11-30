@@ -389,33 +389,17 @@ impl CustomUnrollOp for ReinterpretCastOp {
 
             let piece_ty = lanes_type(ctx, result, per_piece);
             let pieces = state.mappings.get(&input).expect("Should exist").clone();
-            let converted = pieces
-                .into_iter()
-                .map(|piece| {
-                    let new_op = ReinterpretCastOp::new(ctx, piece_ty, piece);
-                    new_op.get_operation().insert_before(ctx, op);
-                    new_op.get_result(ctx)
-                })
-                .collect::<Vec<_>>();
+            let converted = convert_pieces(ctx, pieces, piece_ty, op, ReinterpretCastOp::new);
 
-            let new_results = if per_piece == max {
-                converted
+            if per_piece == max {
+                state.mappings.insert(result, converted);
             } else {
                 let lanes = converted
                     .into_iter()
                     .flat_map(|piece| split_lanes(ctx, piece, op))
-                    .collect::<Vec<_>>();
-                let result_ty = unroll_ty(ctx, result, max);
-                lanes
-                    .chunks(max)
-                    .map(|lanes| {
-                        let joined = CompositeConstructOp::new(ctx, result_ty, lanes.to_vec());
-                        joined.get_operation().insert_before(ctx, op);
-                        joined.get_result(ctx)
-                    })
-                    .collect()
-            };
-            state.mappings.insert(result, new_results);
+                    .collect();
+                replace_with_lanes(ctx, state, result, lanes, op);
+            }
             state.to_erase.push(op);
             return;
         }
@@ -440,37 +424,19 @@ impl CustomUnrollOp for ReinterpretCastOp {
         if in_vec > max {
             let piece_ty = lanes_type(ctx, result, out_vec / factor);
             let pieces = state.mappings.get(&input).expect("Should exist").clone();
-            let converted = pieces
-                .into_iter()
-                .map(|piece| {
-                    let new_op = ReinterpretCastOp::new(ctx, piece_ty, piece);
-                    new_op.get_operation().insert_before(ctx, op);
-                    new_op.get_result(ctx)
-                })
-                .collect::<Vec<_>>();
+            let converted = convert_pieces(ctx, pieces, piece_ty, op, ReinterpretCastOp::new);
             let lanes = converted
                 .iter()
                 .flat_map(|piece| split_lanes(ctx, *piece, op))
                 .collect();
-            let result_ty = result.get_type(ctx);
-            let joined = CompositeConstructOp::new(ctx, result_ty, lanes);
-            joined.get_operation().insert_before(ctx, op);
-            result.replace_all_uses_with(ctx, &joined.get_result(ctx));
+            replace_with_lanes(ctx, state, result, lanes, op);
         } else {
             let piece_ty = unroll_ty(ctx, result, max);
             let lanes = split_lanes(ctx, input, op);
             let new_results = lanes
                 .chunks(in_vec / factor)
                 .map(|chunk| {
-                    let piece = match chunk {
-                        [lane] => *lane,
-                        lanes => {
-                            let ty = lanes_type(ctx, input, lanes.len());
-                            let joined = CompositeConstructOp::new(ctx, ty, lanes.to_vec());
-                            joined.get_operation().insert_before(ctx, op);
-                            joined.get_result(ctx)
-                        }
-                    };
+                    let piece = construct_lanes(ctx, input, chunk, op);
                     let new_op = ReinterpretCastOp::new(ctx, piece_ty, piece);
                     new_op.get_operation().insert_before(ctx, op);
                     new_op.get_result(ctx)
@@ -529,14 +495,7 @@ impl CustomUnrollOp for CastOp {
         if !is_broadcast && in_pack == out_pack {
             let piece_ty = unroll_ty(ctx, result, max);
             let pieces = state.mappings.get(&input).expect("Should exist").clone();
-            let converted = pieces
-                .into_iter()
-                .map(|piece| {
-                    let cast = CastOp::new(ctx, piece_ty, piece);
-                    cast.get_operation().insert_before(ctx, op);
-                    cast.get_result(ctx)
-                })
-                .collect();
+            let converted = convert_pieces(ctx, pieces, piece_ty, op, CastOp::new);
             state.mappings.insert(result, converted);
             state.to_erase.push(op);
             return;
@@ -573,6 +532,25 @@ impl CustomUnrollOp for CastOp {
         replace_with_lanes(ctx, state, result, converted, op);
         state.to_erase.push(op);
     }
+}
+
+/// Convert existing pieces without changing their boundaries. Each caller retains its own
+/// legality checks and chooses the output type and conversion operation.
+fn convert_pieces<O: OneResultInterface>(
+    ctx: &mut Context,
+    pieces: Vec<Value>,
+    piece_ty: TypeHandle,
+    anchor: Ptr<Operation>,
+    create: impl Fn(&mut Context, TypeHandle, Value) -> O,
+) -> Vec<Value> {
+    pieces
+        .into_iter()
+        .map(|piece| {
+            let converted = create(ctx, piece_ty, piece);
+            converted.get_operation().insert_before(ctx, anchor);
+            converted.get_result(ctx)
+        })
+        .collect()
 }
 
 fn unrolled_lanes(
