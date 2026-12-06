@@ -119,6 +119,12 @@ pub struct MetalStream {
     /// [`install_completion_handler`] for why the fault lives here and not on
     /// a buffer.
     pub fault: Arc<Mutex<Option<String>>>,
+    /// Whether a command buffer was committed on this queue without signaling
+    /// `shared_event` after the last signal [`MetalStreamBackend::flush`]
+    /// encoded. While `false` and no encoder is open, the last signal value
+    /// already covers everything submitted, so a flush returns it instead of
+    /// committing an empty signal-only buffer and paying a GPU round trip.
+    pub unsignaled_commits: bool,
 }
 
 impl std::fmt::Debug for MetalStream {
@@ -185,6 +191,7 @@ impl MetalStream {
                 self.fault.clone(),
             );
             (*active.command_buffer).commit();
+            self.unsignaled_commits = true;
             // As a flush does: an open profile measures the dispatches this
             // buffer carries.
             if self.batch_ops > 0
@@ -209,6 +216,8 @@ impl MetalStream {
     /// The caller has [finished](Self::finish) every stream first: the blits
     /// that move the bytes follow every dispatch that could still read them.
     pub fn relocate(&mut self, reason: RelocationReason, failures: &mut ErrorGraph) {
+        // The relocation blits commit on this queue without a signal.
+        self.unsignaled_commits = true;
         let mut copier = MetalCopies::new(self.queue.clone());
         self.memory_management
             .relocate(&mut copier, reason, failures);
@@ -318,6 +327,7 @@ impl MetalEvent {
             ProtocolObject::from_ref(&*self.shared_event);
         (*command_buffer).encodeWaitForEvent_value(event_ref, self.value);
         (*command_buffer).commit();
+        stream.unsignaled_commits = true;
     }
 }
 
@@ -394,11 +404,27 @@ impl EventStreamBackend for MetalStreamBackend {
             last_command_buffer: None,
             profiling: None,
             fault: Arc::new(Mutex::new(None)),
+            unsignaled_commits: false,
         })
     }
 
     fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
         use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLEvent};
+
+        // Nothing open and nothing committed since the last signal: that
+        // signal already follows every submitted command buffer on this
+        // queue, so waiting on it is what a new signal-only buffer would give,
+        // without the commit and GPU round trip. A fault is still reported:
+        // the faulted buffer force-signals its value after recording the
+        // fault, and every wait checks the fault slot.
+        if stream.active_encoder.is_none() && !stream.unsignaled_commits {
+            debug_assert_eq!(stream.batch_ops, 0);
+            return MetalEvent::new(
+                stream.shared_event.clone(),
+                stream.event_counter,
+                stream.fault.clone(),
+            );
+        }
 
         stream.event_counter += 1;
         let signal_value = stream.event_counter;
@@ -444,6 +470,7 @@ impl EventStreamBackend for MetalStreamBackend {
         }
 
         stream.last_command_buffer = Some(command_buffer);
+        stream.unsignaled_commits = false;
 
         stream.batch_ops = 0;
         stream.batch_bytes = 0;
@@ -474,5 +501,91 @@ impl EventStreamBackend for MetalStreamBackend {
 
     fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
         event.wait_sync()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl_server::stream::EventStreamBackend;
+
+    fn stream() -> MetalStream {
+        let device = crate::device::default_device().expect("a Metal device");
+        let mem_props = MemoryDeviceProperties::new(device.maxBufferLength() as u64, 256);
+        MetalStreamBackend::new(
+            device,
+            mem_props,
+            MemoryConfiguration::default(),
+            Arc::new(ServerLogger::default()),
+        )
+        .create_stream()
+        .expect("a Metal stream")
+    }
+
+    fn commit_empty_encoder(stream: &mut MetalStream) {
+        stream.get_or_create_encoder();
+        stream.batch_ops += 1;
+    }
+
+    #[test]
+    fn idle_flush_reuses_the_last_signal() {
+        let mut stream = stream();
+        let mut failures = ErrorGraph::default();
+
+        // A fresh stream has signaled nothing; its value 0 is already reached.
+        let event = MetalStreamBackend::flush(&mut stream, &mut failures);
+        assert_eq!((event.value, stream.event_counter), (0, 0));
+        assert!(stream.last_command_buffer.is_none());
+        MetalStreamBackend::wait_event_sync(event).unwrap();
+
+        // Work flushes with a new signal; a following idle flush reuses it.
+        commit_empty_encoder(&mut stream);
+        let work = MetalStreamBackend::flush(&mut stream, &mut failures);
+        assert_eq!(work.value, 1);
+        let idle = MetalStreamBackend::flush(&mut stream, &mut failures);
+        assert_eq!((idle.value, stream.event_counter), (1, 1));
+        MetalStreamBackend::wait_event_sync(idle).unwrap();
+        MetalStreamBackend::wait_event_sync(work).unwrap();
+    }
+
+    #[test]
+    fn unsignaled_commits_force_a_new_signal() {
+        let mut stream = stream();
+        let mut failures = ErrorGraph::default();
+
+        // `finish` commits without a signal.
+        commit_empty_encoder(&mut stream);
+        stream.finish();
+        let event = MetalStreamBackend::flush(&mut stream, &mut failures);
+        assert_eq!(event.value, 1);
+        MetalStreamBackend::wait_event_sync(event).unwrap();
+
+        // A cross-stream wait commits a wait buffer without a signal.
+        let mut other = self::stream();
+        commit_empty_encoder(&mut other);
+        let foreign = MetalStreamBackend::flush(&mut other, &mut failures);
+        MetalStreamBackend::wait_event(&mut stream, foreign.clone()).unwrap();
+        let event = MetalStreamBackend::flush(&mut stream, &mut failures);
+        assert_eq!(event.value, 2);
+        MetalStreamBackend::wait_event_sync(event).unwrap();
+        MetalStreamBackend::wait_event_sync(foreign).unwrap();
+
+        // The signal clears it again.
+        let idle = MetalStreamBackend::flush(&mut stream, &mut failures);
+        assert_eq!(idle.value, 2);
+    }
+
+    #[test]
+    fn idle_flush_still_reports_a_recorded_fault() {
+        let mut stream = stream();
+        let mut failures = ErrorGraph::default();
+        commit_empty_encoder(&mut stream);
+        MetalStreamBackend::wait_event_sync(MetalStreamBackend::flush(&mut stream, &mut failures))
+            .unwrap();
+        // As a faulted buffer's completion handler would leave it.
+        *stream.fault.lock() = Some("injected".to_string());
+        let idle = MetalStreamBackend::flush(&mut stream, &mut failures);
+        assert_eq!(idle.value, 1);
+        assert!(MetalStreamBackend::wait_event_sync(idle).is_err());
     }
 }
