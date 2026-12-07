@@ -1343,6 +1343,36 @@ impl Client {
         unsafe { self.launch_inner(kernel, count, bindings, self.stream_id()) }
     }
 
+    /// Queues `kernel` to be compiled, without running it: it compiles in one
+    /// batch with every other queued kernel when this device next loads a
+    /// kernel for a launch, or when asked to ([`compile_queued`](Self::compile_queued)).
+    ///
+    /// For a caller that knows which kernels its next launches need: the first
+    /// launch then compiles them together, on as many threads as the
+    /// configured compilation parallelism allows, instead of one launch after
+    /// another each compiling its own. A kernel already loaded or queued is
+    /// left alone. Nothing runs and no buffer is touched; a kernel that fails
+    /// to compile reports it when it is launched, as any queued kernel does.
+    ///
+    /// Unlike a stream discarding its launches, this changes no mode: launches
+    /// any thread issues meanwhile, on this stream or another, run as usual.
+    pub fn queue_compile(&self, kernel: Box<dyn CubeKernel>) {
+        let stream_id = self.stream_id();
+        // Counted where it was issued, as a launch's kernels are.
+        let issued = crate::execution::IssuedRecorder::new();
+        self.device.submit(move |state| {
+            issued.apply(|| unsafe {
+                state.launch(
+                    kernel,
+                    CubeCount::Static(1, 1, 1),
+                    KernelArguments::new(),
+                    stream_id,
+                    crate::execution::LaunchMode::Queue,
+                )
+            });
+        });
+    }
+
     /// Whether the bytes behind `handles` can be trusted, right now and with
     /// no barrier: the claim check a read makes, without the read. One lookup
     /// per handle, so a fusion layer or an autotuner can recover per tensor
