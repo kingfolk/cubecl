@@ -19,6 +19,8 @@ mod tests_bf16_cast;
 mod tests_expm1;
 #[cfg(test)]
 mod tests_multistream;
+#[cfg(test)]
+mod tests_pipelining;
 
 #[cfg(test)]
 mod tests {

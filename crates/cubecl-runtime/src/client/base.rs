@@ -798,6 +798,32 @@ impl Client {
         Launcher::new(self).flush()
     }
 
+    /// Submit the commands queued on the client's stream to the device, without waiting for
+    /// the server to do it.
+    ///
+    /// [`flush`](Self::flush) blocks until the server thread has run every task queued before
+    /// it and committed the stream's work; this hands the same flush to the server thread and
+    /// returns at once, so the caller can prepare more work while the device starts on what is
+    /// queued. What the flush itself reports is dropped: a failure of the work lives on the
+    /// buffers it leaves unwritten, and the next read, sync or check of them surfaces it.
+    pub fn commit(&self) {
+        let stream_id = self.stream_id();
+        self.device.submit(move |server| {
+            let _ = server.flush(stream_id);
+        });
+        self.device.flush_queue();
+    }
+
+    /// Hand every task queued for the server thread to it now, without waiting for it to run
+    /// them.
+    ///
+    /// Writes and launches reach the server thread in batches; a caller that alternates
+    /// preparing work on the host with issuing it can call this after each issue, so the
+    /// server starts on the issued work while the next piece is prepared.
+    pub fn flush_queue(&self) {
+        self.device.flush_queue();
+    }
+
     /// Compile every kernel queued for compilation (see
     /// [`Server::compile_queued`]), before the work submitted after it.
     ///
