@@ -1,7 +1,7 @@
 use crate::compute::capture::RecordedDispatch;
 use crate::compute::driver::MetalBindings;
 use crate::compute::pipelines::MetalCompiledKernel;
-use crate::memory::MetalStorage;
+use crate::memory::{MetalResource, MetalStorage};
 use cubecl_core::{
     MemoryConfiguration,
     server::{DeviceCaptures, IoError, LaunchError, ProfilingToken, ServerError},
@@ -231,6 +231,39 @@ impl ProfileWindows {
     }
 }
 
+/// The slices of the device's buffers that work encoded on a queue binds, each
+/// with the signal value of the batch that holds it, so a host copy can tell
+/// whether work that has not run yet may read or write its destination.
+#[derive(Default)]
+struct PendingUses {
+    uses: Vec<PendingUse>,
+    /// Work whose slices are not listed (a graph replay binds every buffer its
+    /// graph declares) holds every slice until this value is signaled.
+    opaque_until: u64,
+    /// The other streams' events the queue's work waits for: until they are
+    /// signaled, that work — which may write any slice the queue writes to —
+    /// has not run either.
+    waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+}
+
+/// One slice that encoded work binds: bytes `start..end` of the buffer at
+/// `buffer`, bound until the queue signals `value`.
+struct PendingUse {
+    buffer: usize,
+    start: usize,
+    end: usize,
+    value: u64,
+}
+
+/// Entries kept before the ones whose work has run are dropped on recording.
+const PENDING_USES_PRUNE_AT: usize = 1024;
+
+/// The address of the buffer `resource` is a slice of, which names the buffer
+/// as long as the work binding it keeps it alive.
+fn buffer_address(resource: &MetalResource) -> usize {
+    (resource.buffer() as *const ProtocolObject<dyn MTLBuffer>).cast::<u8>() as usize
+}
+
 /// A stream's command queue: the batch it is filling, and what its committed
 /// work signals.
 pub struct MetalQueue {
@@ -253,6 +286,8 @@ pub struct MetalQueue {
     last_command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// The profile windows open on this stream, and the command buffers they measure.
     pub profile_windows: ProfileWindows,
+    /// The slices of the device's buffers the work encoded so far binds, until it has run.
+    pending_uses: PendingUses,
     /// The first GPU-time fault a completed command buffer reported, sticky
     /// for the stream's life. Shared with every completion handler and every
     /// [`MetalEvent`], whose waits fail on it — see
@@ -270,6 +305,68 @@ impl MetalQueue {
     /// The batch being filled, opened when none is.
     pub fn batch(&mut self) -> &mut Batch {
         self.batch.get_or_insert_with(|| Batch::open(&self.queue))
+    }
+
+    /// Record that work just encoded in the open batch binds `resource`, until
+    /// the batch has run.
+    pub fn note_use(&mut self, resource: &MetalResource) {
+        if self.pending_uses.uses.len() >= PENDING_USES_PRUNE_AT {
+            let signaled = self.shared_event.signaledValue();
+            self.pending_uses.uses.retain(|used| used.value > signaled);
+        }
+        let start = resource.offset();
+        self.pending_uses.uses.push(PendingUse {
+            buffer: buffer_address(resource),
+            start,
+            end: start + resource.size(),
+            // The open batch commits with the next signal value.
+            value: self.event_counter + 1,
+        });
+    }
+
+    /// Record that work just encoded in the open batch binds slices that are
+    /// not listed, so every host copy waits for the batch to run.
+    pub fn note_opaque_use(&mut self) {
+        self.pending_uses.opaque_until = self.event_counter + 1;
+    }
+
+    /// Wait for the work that may still read or write `target` — the whole
+    /// stream, as [`drain`](Self::drain) does, or nothing when no work that has
+    /// not run binds any byte of it and no other stream's work the queue waits
+    /// for is still running. A stream that has faulted always drains, so the
+    /// copy fails on the fault as it would have.
+    ///
+    /// # Errors
+    ///
+    /// The fault the wait reveals, when the stream failed at execution time.
+    pub fn drain_for(&mut self, target: &MetalResource) -> Result<(), ServerError> {
+        let signaled = self.shared_event.signaledValue();
+        self.pending_uses.uses.retain(|used| used.value > signaled);
+        self.pending_uses
+            .waits
+            .retain(|(event, value)| event.signaledValue() < *value);
+        let buffer = buffer_address(target);
+        let start = target.offset();
+        let end = start + target.size();
+        let busy = self.pending_uses.opaque_until > signaled
+            || !self.pending_uses.waits.is_empty()
+            || self
+                .pending_uses
+                .uses
+                .iter()
+                .any(|used| used.buffer == buffer && used.start < end && start < used.end)
+            || self.fault.lock().is_some();
+        #[cfg(test)]
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            if busy {
+                &tests::WRITES_DRAINED
+            } else {
+                &tests::WRITES_SKIPPED
+            }
+            .fetch_add(1, Relaxed);
+        }
+        if busy { self.drain() } else { Ok(()) }
     }
 
     /// Encode one dispatch of `kernel` over `count` threadgroups, given
@@ -325,6 +422,9 @@ impl MetalQueue {
             kernel.threads_per_threadgroup(),
         );
         batch.temporaries.extend(info_buffer);
+        for resource in &bindings.buffers {
+            self.note_use(resource);
+        }
 
         let bytes = bindings
             .buffers
@@ -420,7 +520,8 @@ impl MetalQueue {
         // Every command buffer the queue commits signals, so with no batch
         // open the last signal covers them all: an idle stream is drained
         // without an empty command buffer's round trip to the GPU — each of
-        // a write's copies drains the stream.
+        // a read's copies drains the stream, and so does a write's whose
+        // destination pending work binds.
         let event = match self.batch {
             Some(_) => self.flush(),
             None => MetalEvent::new(
@@ -562,6 +663,25 @@ impl MetalStream {
                 backtrace: cubecl_environment::backtrace::BackTrace::capture(),
             })
     }
+
+    /// Ready `target` for the host to copy into: refused inside a capture
+    /// window, and otherwise once no work submitted to the stream that has not
+    /// run binds any of its bytes (see [`MetalQueue::drain_for`]).
+    ///
+    /// Work on other streams is waited for as [`host_access`](Self::host_access)
+    /// waits for it: not here.
+    ///
+    /// # Errors
+    ///
+    /// The refusal while recording, and the fault a wait reveals.
+    pub fn host_write_access(&self, target: &MetalResource) -> Result<(), IoError> {
+        self.reject_while_recording("write")
+            .and_then(|_| self.queue().drain_for(target))
+            .map_err(|err| IoError::Unknown {
+                description: err.to_string(),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            })
+    }
 }
 
 /// Metal event for synchronization using `MTLSharedEvent`.
@@ -636,6 +756,12 @@ impl MetalEvent {
         batch
             .command_buffer
             .encodeWaitForEvent_value(event_ref, self.value);
+        // A host copy on this queue lands after the other stream's work only
+        // by waiting for it; see `MetalQueue::drain_for`.
+        queue
+            .pending_uses
+            .waits
+            .push((self.shared_event.clone(), self.value));
     }
 }
 
@@ -756,6 +882,7 @@ impl EventStreamBackend for MetalStreamBackend {
                 max_submitted_ops,
                 last_command_buffer: None,
                 profile_windows: ProfileWindows::default(),
+                pending_uses: PendingUses::default(),
                 fault: Arc::new(Mutex::new(None)),
             })),
             memory_management,
@@ -797,4 +924,14 @@ impl EventStreamBackend for MetalStreamBackend {
     fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use core::sync::atomic::AtomicU64;
+
+    /// Host writes that drained their stream, process-wide.
+    pub(crate) static WRITES_DRAINED: AtomicU64 = AtomicU64::new(0);
+    /// Host writes that ran without draining, process-wide.
+    pub(crate) static WRITES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 }

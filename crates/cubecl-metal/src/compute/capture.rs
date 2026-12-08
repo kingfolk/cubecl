@@ -321,6 +321,9 @@ impl GraphDriver for Metal {
         );
         // SAFETY: the commands bind only buffers declared resident above.
         unsafe { encoder.executeCommandsInBuffer_withRange(&commands.replayed, range) };
+        // The commands bind whatever the graph declares, which no host copy
+        // checks slice by slice.
+        queue.note_opaque_use();
         // Committed now, as a graph launch is, so the event says when this
         // replay has run.
         commands

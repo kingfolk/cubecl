@@ -132,11 +132,12 @@ impl Driver for Metal {
         data: &[u8],
         stream: &MetalStream,
     ) -> Result<(), IoError> {
-        stream.host_access("write")?;
+        stream.host_write_access(resource)?;
         let target = resource.host_ptr(layout, data.len())?;
         match layout.pitch {
-            // SAFETY: the stream has drained, so nothing reads or writes the
-            // target, and `host_ptr` checked it holds the copy.
+            // SAFETY: no work the stream has not run binds the target, so
+            // nothing reads or writes it, and `host_ptr` checked it holds the
+            // copy.
             None => unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), target, data.len()) },
             Some(pitch) => {
                 for row in 0..pitch.height {
@@ -178,6 +179,8 @@ impl Driver for Metal {
                     source.size().next_multiple_of(4),
                 );
         }
+        queue.note_use(source);
+        queue.note_use(target);
         // Counted as a launch is, so the batch holding it is work a profile
         // window measures and the batch limits see.
         queue.encoded(1, source.size());
