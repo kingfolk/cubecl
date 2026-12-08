@@ -18,6 +18,8 @@ mod tests_bf16_cast;
 #[cfg(test)]
 mod tests_expm1;
 #[cfg(test)]
+mod tests_host_write;
+#[cfg(test)]
 mod tests_multistream;
 
 #[cfg(test)]
