@@ -160,3 +160,124 @@ fn host_write_waits_only_for_pending_work_on_its_destination() {
         drop(busy_out);
     }
 }
+
+#[cube(launch_unchecked)]
+fn add_into_kernel(input: &[u32], output: &mut [u32]) {
+    if ABSOLUTE_POS < output.len() {
+        output[ABSOLUTE_POS] += input[ABSOLUTE_POS];
+    }
+}
+
+fn add_into(client: &Client, input: &Handle, output: &Handle, n: usize) {
+    unsafe {
+        add_into_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(n.div_ceil(256) as u32, 1, 1),
+            CubeDim::new_1d(256),
+            BufferArg::from_raw_parts(input.clone(), n),
+            BufferArg::from_raw_parts(output.clone(), n),
+        );
+    }
+}
+
+/// Launches of one batch that read what the one before wrote (read after
+/// write) run in order, for large buffers of their own and for small ones the
+/// pool carves out of one device buffer.
+#[test]
+fn concurrent_pass_orders_a_chain_of_dependent_launches() {
+    let client = client();
+    for n in [1 << 20, 64] {
+        for round in 0..10u32 {
+            let start = data(n, round);
+            let mut current = client.create_from_slice(u32::as_bytes(&start));
+            let _ = client.read_one_unchecked(current.clone());
+            for _ in 0..24 {
+                let next = client.empty(n * 4);
+                add_one(&client, &current, &next, n);
+                current = next;
+            }
+            let expected: Vec<u32> = start.iter().map(|v| v.wrapping_add(24)).collect();
+            assert_eq!(
+                u32::from_bytes(&client.read_one_unchecked(current)),
+                &expected[..]
+            );
+        }
+    }
+}
+
+/// A launch that overwrites what an earlier launch of the batch reads (write
+/// after read), or accumulates into what an earlier one wrote (write after
+/// write), runs after it; independent launches in between change nothing.
+#[test]
+fn concurrent_pass_orders_overwrites_and_accumulations() {
+    let client = client();
+    let n = 1 << 20;
+    for round in 0..10u32 {
+        let a = data(n, round);
+        let b = data(n, round + 500);
+        let x = client.create_from_slice(u32::as_bytes(&a));
+        let y = client.create_from_slice(u32::as_bytes(&b));
+        let snapshot = client.empty(n * 4);
+        let sum = client.empty(n * 4);
+        let _ = client.read_one_unchecked(sum.clone());
+
+        // Write after read: `snapshot` must hold `x` from before `x` is
+        // overwritten with `y`.
+        copy(&client, &x, &snapshot, n);
+        let independent: Vec<_> = (0..8)
+            .map(|_| {
+                let out = client.empty(n * 4);
+                copy(&client, &y, &out, n);
+                out
+            })
+            .collect();
+        copy(&client, &y, &x, n);
+
+        // Write after write: `sum` = y, then += snapshot, then += x (now y).
+        copy(&client, &y, &sum, n);
+        add_into(&client, &snapshot, &sum, n);
+        add_into(&client, &x, &sum, n);
+
+        let expected: Vec<u32> = a
+            .iter()
+            .zip(&b)
+            .map(|(a, b)| b.wrapping_add(*a).wrapping_add(*b))
+            .collect();
+        assert_eq!(
+            u32::from_bytes(&client.read_one_unchecked(snapshot)),
+            &a[..]
+        );
+        assert_eq!(u32::from_bytes(&client.read_one_unchecked(x)), &b[..]);
+        assert_eq!(
+            u32::from_bytes(&client.read_one_unchecked(sum)),
+            &expected[..]
+        );
+        for out in independent {
+            assert_eq!(u32::from_bytes(&client.read_one_unchecked(out)), &b[..]);
+        }
+    }
+}
+
+/// Launches that only read a shared input and write outputs of their own all
+/// see the input and leave the right results.
+#[test]
+fn concurrent_pass_runs_independent_launches() {
+    let client = client();
+    let n = 1 << 18;
+    let input = data(n, 7);
+    let shared = client.create_from_slice(u32::as_bytes(&input));
+    let outputs: Vec<_> = (0..32)
+        .map(|_| {
+            let out = client.empty(n * 4);
+            add_one(&client, &shared, &out, n);
+            out
+        })
+        .collect();
+    let expected: Vec<u32> = input.iter().map(|v| v + 1).collect();
+    for out in outputs {
+        assert_eq!(
+            u32::from_bytes(&client.read_one_unchecked(out)),
+            &expected[..]
+        );
+    }
+}

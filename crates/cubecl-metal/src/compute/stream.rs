@@ -8,6 +8,7 @@ use cubecl_core::{
 };
 use cubecl_environment::sync::Mutex;
 use cubecl_ir::MemoryDeviceProperties;
+use cubecl_server::kernel::BufferIOAttr;
 use cubecl_server::{
     info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
@@ -22,9 +23,9 @@ use cubecl_server::{
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLEvent, MTLResourceOptions,
-    MTLSharedEvent, MTLSize,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLDispatchType,
+    MTLEvent, MTLResourceOptions, MTLSharedEvent, MTLSize,
 };
 use std::cell::{RefCell, RefMut};
 use std::ptr::NonNull;
@@ -36,16 +37,52 @@ const MAX_INLINE_INFO_BYTES: usize = 4096;
 
 /// The pass a batch's command buffer has open.
 enum Pass {
+    /// Dispatches run in the order they are encoded.
     Compute(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>),
+    /// Dispatches may run at the same time; [`Batch::order`] puts a barrier
+    /// before one that depends on an earlier one.
+    ConcurrentCompute(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>),
     Blit(Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>),
 }
 
 impl Pass {
     fn end(self) {
         match self {
-            Pass::Compute(encoder) => encoder.endEncoding(),
+            Pass::Compute(encoder) | Pass::ConcurrentCompute(encoder) => encoder.endEncoding(),
             Pass::Blit(encoder) => encoder.endEncoding(),
         }
+    }
+}
+
+/// Bytes `start..end` of the buffer at `buffer`, as a dispatch reads them, or
+/// writes them (and may read them too).
+#[derive(Clone, Copy)]
+pub struct Access {
+    buffer: usize,
+    start: usize,
+    end: usize,
+    writes: bool,
+}
+
+impl Access {
+    /// `resource`'s bytes, written when `writes`.
+    pub fn of(resource: &MetalResource, writes: bool) -> Self {
+        let start = resource.offset();
+        Self {
+            buffer: buffer_address(resource),
+            start,
+            end: start + resource.size(),
+            writes,
+        }
+    }
+
+    /// Whether running this and `other` at the same time could change what
+    /// either sees: they share a byte and at least one writes it.
+    fn conflicts(&self, other: &Access) -> bool {
+        (self.writes || other.writes)
+            && self.buffer == other.buffer
+            && self.start < other.end
+            && other.start < self.end
     }
 }
 
@@ -56,6 +93,9 @@ pub struct Batch {
     pass: Option<Pass>,
     /// Temporary buffers that must stay alive until this batch's work completes.
     temporaries: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// What the dispatches of the open concurrent pass since its last barrier
+    /// access.
+    accesses: Vec<Access>,
 }
 
 impl Batch {
@@ -66,7 +106,49 @@ impl Batch {
                 .expect("Failed to create command buffer"),
             pass: None,
             temporaries: Vec::new(),
+            accesses: Vec::new(),
         }
+    }
+
+    /// The batch's concurrent compute pass, opened in place of whatever pass is
+    /// open. Its dispatches may overlap: order each with [`order`](Self::order)
+    /// before encoding it.
+    pub fn concurrent_compute(&mut self) -> &ProtocolObject<dyn MTLComputeCommandEncoder> {
+        if !matches!(self.pass, Some(Pass::ConcurrentCompute(_))) {
+            self.end_pass();
+            let encoder = self
+                .command_buffer
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .expect("Failed to create compute command encoder");
+            self.pass = Some(Pass::ConcurrentCompute(encoder));
+        }
+        match &self.pass {
+            Some(Pass::ConcurrentCompute(encoder)) => encoder,
+            _ => unreachable!("the concurrent compute pass was opened above"),
+        }
+    }
+
+    /// Order a dispatch about to be encoded in the open concurrent pass after
+    /// every earlier one it conflicts with, given what it `accesses`: a buffer
+    /// barrier goes in first when it reads what one since the last barrier
+    /// writes, or writes what one reads or writes.
+    ///
+    /// Passes are ordered by Metal's hazard tracking, so only dispatches of
+    /// the same concurrent pass need this.
+    pub fn order(&mut self, accesses: &[Access]) {
+        let Some(Pass::ConcurrentCompute(encoder)) = &self.pass else {
+            unreachable!("ordering applies to the concurrent pass, opened before it")
+        };
+        let conflict = accesses.iter().any(|access| {
+            self.accesses
+                .iter()
+                .any(|earlier| access.conflicts(earlier))
+        });
+        if conflict {
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            self.accesses.clear();
+        }
+        self.accesses.extend_from_slice(accesses);
     }
 
     /// The batch's compute pass, opened in place of whatever pass is open.
@@ -105,6 +187,7 @@ impl Batch {
         if let Some(pass) = self.pass.take() {
             pass.end();
         }
+        self.accesses.clear();
     }
 
     /// End the open pass and commit the command buffer, which signals
@@ -390,8 +473,26 @@ impl MetalQueue {
         };
         let info_index = bindings.buffers.len();
 
+        // A kernel compiled before its buffers' use was known is taken to read
+        // and write every one; one it never touches orders nothing.
+        let accesses: Vec<Access> = bindings
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, resource)| {
+                let io = kernel.io.as_ref().and_then(|io| io.get(index).copied());
+                match io {
+                    Some(BufferIOAttr::Dead) => None,
+                    Some(io) => Some(Access::of(resource, io.is_writable())),
+                    None => Some(Access::of(resource, true)),
+                }
+            })
+            .collect();
+
         let batch = self.batch();
-        let encoder = batch.compute();
+        batch.concurrent_compute();
+        batch.order(&accesses);
+        let encoder = batch.concurrent_compute();
         encoder.setComputePipelineState(&kernel.pipeline);
         for (index, resource) in bindings.buffers.iter().enumerate() {
             // SAFETY: the resource is a live slice of its buffer, which the
