@@ -1,13 +1,14 @@
 use crate::compute::capture::RecordedDispatch;
 use crate::compute::driver::MetalBindings;
 use crate::compute::pipelines::MetalCompiledKernel;
-use crate::memory::MetalStorage;
+use crate::memory::{MetalResource, MetalStorage};
 use cubecl_core::{
     MemoryConfiguration,
     server::{DeviceCaptures, IoError, LaunchError, ProfilingToken, ServerError},
 };
 use cubecl_environment::sync::Mutex;
 use cubecl_ir::MemoryDeviceProperties;
+use cubecl_server::kernel::BufferIOAttr;
 use cubecl_server::{
     info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
@@ -22,9 +23,9 @@ use cubecl_server::{
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLEvent, MTLResourceOptions,
-    MTLSharedEvent, MTLSize,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLDevice, MTLDispatchType,
+    MTLEvent, MTLResourceOptions, MTLSharedEvent, MTLSize,
 };
 use std::cell::{RefCell, RefMut};
 use std::ptr::NonNull;
@@ -36,16 +37,52 @@ const MAX_INLINE_INFO_BYTES: usize = 4096;
 
 /// The pass a batch's command buffer has open.
 enum Pass {
+    /// Dispatches run in the order they are encoded.
     Compute(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>),
+    /// Dispatches may run at the same time; [`Batch::order`] puts a barrier
+    /// before one that depends on an earlier one.
+    ConcurrentCompute(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>),
     Blit(Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>),
 }
 
 impl Pass {
     fn end(self) {
         match self {
-            Pass::Compute(encoder) => encoder.endEncoding(),
+            Pass::Compute(encoder) | Pass::ConcurrentCompute(encoder) => encoder.endEncoding(),
             Pass::Blit(encoder) => encoder.endEncoding(),
         }
+    }
+}
+
+/// Bytes `start..end` of the buffer at `buffer`, as a dispatch reads them, or
+/// writes them (and may read them too).
+#[derive(Clone, Copy)]
+pub struct Access {
+    buffer: usize,
+    start: usize,
+    end: usize,
+    writes: bool,
+}
+
+impl Access {
+    /// `resource`'s bytes, written when `writes`.
+    pub fn of(resource: &MetalResource, writes: bool) -> Self {
+        let start = resource.offset();
+        Self {
+            buffer: buffer_address(resource),
+            start,
+            end: start + resource.size(),
+            writes,
+        }
+    }
+
+    /// Whether running this and `other` at the same time could change what
+    /// either sees: they share a byte and at least one writes it.
+    fn conflicts(&self, other: &Access) -> bool {
+        (self.writes || other.writes)
+            && self.buffer == other.buffer
+            && self.start < other.end
+            && other.start < self.end
     }
 }
 
@@ -56,6 +93,9 @@ pub struct Batch {
     pass: Option<Pass>,
     /// Temporary buffers that must stay alive until this batch's work completes.
     temporaries: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// What the dispatches of the open concurrent pass since its last barrier
+    /// access.
+    accesses: Vec<Access>,
 }
 
 impl Batch {
@@ -66,7 +106,49 @@ impl Batch {
                 .expect("Failed to create command buffer"),
             pass: None,
             temporaries: Vec::new(),
+            accesses: Vec::new(),
         }
+    }
+
+    /// The batch's concurrent compute pass, opened in place of whatever pass is
+    /// open. Its dispatches may overlap: order each with [`order`](Self::order)
+    /// before encoding it.
+    pub fn concurrent_compute(&mut self) -> &ProtocolObject<dyn MTLComputeCommandEncoder> {
+        if !matches!(self.pass, Some(Pass::ConcurrentCompute(_))) {
+            self.end_pass();
+            let encoder = self
+                .command_buffer
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .expect("Failed to create compute command encoder");
+            self.pass = Some(Pass::ConcurrentCompute(encoder));
+        }
+        match &self.pass {
+            Some(Pass::ConcurrentCompute(encoder)) => encoder,
+            _ => unreachable!("the concurrent compute pass was opened above"),
+        }
+    }
+
+    /// Order a dispatch about to be encoded in the open concurrent pass after
+    /// every earlier one it conflicts with, given what it `accesses`: a buffer
+    /// barrier goes in first when it reads what one since the last barrier
+    /// writes, or writes what one reads or writes.
+    ///
+    /// Passes are ordered by Metal's hazard tracking, so only dispatches of
+    /// the same concurrent pass need this.
+    pub fn order(&mut self, accesses: &[Access]) {
+        let Some(Pass::ConcurrentCompute(encoder)) = &self.pass else {
+            unreachable!("ordering applies to the concurrent pass, opened before it")
+        };
+        let conflict = accesses.iter().any(|access| {
+            self.accesses
+                .iter()
+                .any(|earlier| access.conflicts(earlier))
+        });
+        if conflict {
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            self.accesses.clear();
+        }
+        self.accesses.extend_from_slice(accesses);
     }
 
     /// The batch's compute pass, opened in place of whatever pass is open.
@@ -105,6 +187,7 @@ impl Batch {
         if let Some(pass) = self.pass.take() {
             pass.end();
         }
+        self.accesses.clear();
     }
 
     /// End the open pass and commit the command buffer, which signals
@@ -231,6 +314,39 @@ impl ProfileWindows {
     }
 }
 
+/// The slices of the device's buffers that work encoded on a queue binds, each
+/// with the signal value of the batch that holds it, so a host copy can tell
+/// whether work that has not run yet may read or write its destination.
+#[derive(Default)]
+struct PendingUses {
+    uses: Vec<PendingUse>,
+    /// Work whose slices are not listed (a graph replay binds every buffer its
+    /// graph declares) holds every slice until this value is signaled.
+    opaque_until: u64,
+    /// The other streams' events the queue's work waits for: until they are
+    /// signaled, that work — which may write any slice the queue writes to —
+    /// has not run either.
+    waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+}
+
+/// One slice that encoded work binds: bytes `start..end` of the buffer at
+/// `buffer`, bound until the queue signals `value`.
+struct PendingUse {
+    buffer: usize,
+    start: usize,
+    end: usize,
+    value: u64,
+}
+
+/// Entries kept before the ones whose work has run are dropped on recording.
+const PENDING_USES_PRUNE_AT: usize = 1024;
+
+/// The address of the buffer `resource` is a slice of, which names the buffer
+/// as long as the work binding it keeps it alive.
+fn buffer_address(resource: &MetalResource) -> usize {
+    (resource.buffer() as *const ProtocolObject<dyn MTLBuffer>).cast::<u8>() as usize
+}
+
 /// A stream's command queue: the batch it is filling, and what its committed
 /// work signals.
 pub struct MetalQueue {
@@ -253,6 +369,8 @@ pub struct MetalQueue {
     last_command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// The profile windows open on this stream, and the command buffers they measure.
     pub profile_windows: ProfileWindows,
+    /// The slices of the device's buffers the work encoded so far binds, until it has run.
+    pending_uses: PendingUses,
     /// The first GPU-time fault a completed command buffer reported, sticky
     /// for the stream's life. Shared with every completion handler and every
     /// [`MetalEvent`], whose waits fail on it — see
@@ -270,6 +388,68 @@ impl MetalQueue {
     /// The batch being filled, opened when none is.
     pub fn batch(&mut self) -> &mut Batch {
         self.batch.get_or_insert_with(|| Batch::open(&self.queue))
+    }
+
+    /// Record that work just encoded in the open batch binds `resource`, until
+    /// the batch has run.
+    pub fn note_use(&mut self, resource: &MetalResource) {
+        if self.pending_uses.uses.len() >= PENDING_USES_PRUNE_AT {
+            let signaled = self.shared_event.signaledValue();
+            self.pending_uses.uses.retain(|used| used.value > signaled);
+        }
+        let start = resource.offset();
+        self.pending_uses.uses.push(PendingUse {
+            buffer: buffer_address(resource),
+            start,
+            end: start + resource.size(),
+            // The open batch commits with the next signal value.
+            value: self.event_counter + 1,
+        });
+    }
+
+    /// Record that work just encoded in the open batch binds slices that are
+    /// not listed, so every host copy waits for the batch to run.
+    pub fn note_opaque_use(&mut self) {
+        self.pending_uses.opaque_until = self.event_counter + 1;
+    }
+
+    /// Wait for the work that may still read or write `target` — the whole
+    /// stream, as [`drain`](Self::drain) does, or nothing when no work that has
+    /// not run binds any byte of it and no other stream's work the queue waits
+    /// for is still running. A stream that has faulted always drains, so the
+    /// copy fails on the fault as it would have.
+    ///
+    /// # Errors
+    ///
+    /// The fault the wait reveals, when the stream failed at execution time.
+    pub fn drain_for(&mut self, target: &MetalResource) -> Result<(), ServerError> {
+        let signaled = self.shared_event.signaledValue();
+        self.pending_uses.uses.retain(|used| used.value > signaled);
+        self.pending_uses
+            .waits
+            .retain(|(event, value)| event.signaledValue() < *value);
+        let buffer = buffer_address(target);
+        let start = target.offset();
+        let end = start + target.size();
+        let busy = self.pending_uses.opaque_until > signaled
+            || !self.pending_uses.waits.is_empty()
+            || self
+                .pending_uses
+                .uses
+                .iter()
+                .any(|used| used.buffer == buffer && used.start < end && start < used.end)
+            || self.fault.lock().is_some();
+        #[cfg(test)]
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            if busy {
+                &tests::WRITES_DRAINED
+            } else {
+                &tests::WRITES_SKIPPED
+            }
+            .fetch_add(1, Relaxed);
+        }
+        if busy { self.drain() } else { Ok(()) }
     }
 
     /// Encode one dispatch of `kernel` over `count` threadgroups, given
@@ -293,8 +473,26 @@ impl MetalQueue {
         };
         let info_index = bindings.buffers.len();
 
+        // A kernel compiled before its buffers' use was known is taken to read
+        // and write every one; one it never touches orders nothing.
+        let accesses: Vec<Access> = bindings
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, resource)| {
+                let io = kernel.io.as_ref().and_then(|io| io.get(index).copied());
+                match io {
+                    Some(BufferIOAttr::Dead) => None,
+                    Some(io) => Some(Access::of(resource, io.is_writable())),
+                    None => Some(Access::of(resource, true)),
+                }
+            })
+            .collect();
+
         let batch = self.batch();
-        let encoder = batch.compute();
+        batch.concurrent_compute();
+        batch.order(&accesses);
+        let encoder = batch.concurrent_compute();
         encoder.setComputePipelineState(&kernel.pipeline);
         for (index, resource) in bindings.buffers.iter().enumerate() {
             // SAFETY: the resource is a live slice of its buffer, which the
@@ -325,6 +523,9 @@ impl MetalQueue {
             kernel.threads_per_threadgroup(),
         );
         batch.temporaries.extend(info_buffer);
+        for resource in &bindings.buffers {
+            self.note_use(resource);
+        }
 
         let bytes = bindings
             .buffers
@@ -420,7 +621,8 @@ impl MetalQueue {
         // Every command buffer the queue commits signals, so with no batch
         // open the last signal covers them all: an idle stream is drained
         // without an empty command buffer's round trip to the GPU — each of
-        // a write's copies drains the stream.
+        // a read's copies drains the stream, and so does a write's whose
+        // destination pending work binds.
         let event = match self.batch {
             Some(_) => self.flush(),
             None => MetalEvent::new(
@@ -562,6 +764,25 @@ impl MetalStream {
                 backtrace: cubecl_environment::backtrace::BackTrace::capture(),
             })
     }
+
+    /// Ready `target` for the host to copy into: refused inside a capture
+    /// window, and otherwise once no work submitted to the stream that has not
+    /// run binds any of its bytes (see [`MetalQueue::drain_for`]).
+    ///
+    /// Work on other streams is waited for as [`host_access`](Self::host_access)
+    /// waits for it: not here.
+    ///
+    /// # Errors
+    ///
+    /// The refusal while recording, and the fault a wait reveals.
+    pub fn host_write_access(&self, target: &MetalResource) -> Result<(), IoError> {
+        self.reject_while_recording("write")
+            .and_then(|_| self.queue().drain_for(target))
+            .map_err(|err| IoError::Unknown {
+                description: err.to_string(),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            })
+    }
 }
 
 /// Metal event for synchronization using `MTLSharedEvent`.
@@ -636,6 +857,12 @@ impl MetalEvent {
         batch
             .command_buffer
             .encodeWaitForEvent_value(event_ref, self.value);
+        // A host copy on this queue lands after the other stream's work only
+        // by waiting for it; see `MetalQueue::drain_for`.
+        queue
+            .pending_uses
+            .waits
+            .push((self.shared_event.clone(), self.value));
     }
 }
 
@@ -756,6 +983,7 @@ impl EventStreamBackend for MetalStreamBackend {
                 max_submitted_ops,
                 last_command_buffer: None,
                 profile_windows: ProfileWindows::default(),
+                pending_uses: PendingUses::default(),
                 fault: Arc::new(Mutex::new(None)),
             })),
             memory_management,
@@ -797,4 +1025,14 @@ impl EventStreamBackend for MetalStreamBackend {
     fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use core::sync::atomic::AtomicU64;
+
+    /// Host writes that drained their stream, process-wide.
+    pub(crate) static WRITES_DRAINED: AtomicU64 = AtomicU64::new(0);
+    /// Host writes that ran without draining, process-wide.
+    pub(crate) static WRITES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 }
