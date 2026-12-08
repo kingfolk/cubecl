@@ -511,7 +511,14 @@ impl<'a, D: Driver> Command<'a, D> {
         descriptor: CopyDescriptor,
         stream_id: Option<StreamId>,
     ) -> Result<Bytes, IoError> {
-        let mut bytes = self.reserve_cpu(num_bytes(&descriptor), stream_id);
+        let size = num_bytes(&descriptor);
+        let mut bytes = match D::HOST_COPY_IN_PLACE {
+            // The copy is the host's own, done when it returns: pinned memory
+            // buys it nothing, and a heap buffer costs less than a reservation
+            // from the pool.
+            true => Bytes::from_bytes_vec(vec![0; size]),
+            false => self.reserve_cpu(size, stream_id),
+        };
         self.write_to_cpu(descriptor, &mut bytes, stream_id)?;
 
         Ok(bytes)
@@ -589,13 +596,24 @@ impl<'a, D: Driver> Command<'a, D> {
 
     /// Enqueue the copy of `data` into `resource`, staged through pinned host memory when the
     /// bytes call for it, and hold the bytes until the device is done reading them: in the drop
-    /// queue, or with the graph a recording seals into.
+    /// queue, or with the graph a recording seals into. A driver that copies
+    /// [in place](Driver::HOST_COPY_IN_PLACE) takes `data` as it is and is done with it on return.
     fn copy_staged(
         &mut self,
         resource: &DeviceResource<D>,
         layout: &CopyLayout<'_>,
         data: Bytes,
     ) -> Result<(), IoError> {
+        if D::HOST_COPY_IN_PLACE {
+            let current = self.streams.current();
+            if !current.capturing().is_recording() {
+                // SAFETY: `resource` is a live device allocation and `data` a
+                // valid host buffer, which the driver has finished reading
+                // when the copy returns, so it is dropped here.
+                return unsafe { D::copy_to_device(resource, layout, &data, current) };
+            }
+        }
+
         let size = data.len();
         let staging = Staging::of(size, data.property());
 
@@ -726,11 +744,19 @@ impl<'a, D: Driver> Command<'a, D> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let mut staging = self.reserve_cpu(bytes.len(), None);
-        staging.copy_from_slice(bytes);
         let shape = [bytes.len()].into();
         let strides = [1].into();
         let layout = CopyLayout::of(&shape, &strides, 1)?;
+        if D::HOST_COPY_IN_PLACE {
+            let current = self.streams.current();
+            if !current.capturing().is_recording() {
+                // SAFETY: `resource` is a live slot of the info memory, and the driver has
+                // finished reading `bytes` when the copy returns.
+                return unsafe { D::copy_to_device(resource, &layout, bytes, current) };
+            }
+        }
+        let mut staging = self.reserve_cpu(bytes.len(), None);
+        staging.copy_from_slice(bytes);
         self.copy_staged(resource, &layout, staging)
     }
 
