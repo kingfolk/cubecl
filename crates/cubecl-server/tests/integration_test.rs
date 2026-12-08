@@ -633,6 +633,35 @@ fn execute_elementwise_addition() {
     assert_eq!(obtained_resource, Vec::from([4, 5, 6]))
 }
 
+/// A queued kernel runs nothing and touches no buffer, and a launch issued
+/// after it on the same stream runs as usual: queueing sets no stream mode.
+#[test_log::test]
+#[serial_test::parallel]
+fn a_queued_kernel_runs_nothing_and_launches_after_it_run() {
+    let client = test_client(&DummyDevice);
+    let lhs = client.create_from_slice(&[0, 1, 2]);
+    let rhs = client.create_from_slice(&[4, 4, 4]);
+    let out = client.create_from_slice(&[9, 9, 9]);
+
+    client.queue_compile(Box::new(KernelTask::new(DummyElementwiseAddition)));
+    assert_eq!(
+        client.read_one(out.clone()).unwrap().to_vec(),
+        vec![9, 9, 9],
+        "a queued kernel has no bindings to write"
+    );
+
+    client.launch(
+        Box::new(KernelTask::new(DummyElementwiseAddition)),
+        CubeCount::Static(1, 1, 1),
+        KernelArguments::new().with_buffers(vec![
+            lhs.binding(),
+            rhs.binding(),
+            out.clone().binding(),
+        ]),
+    );
+    assert_eq!(client.read_one(out).unwrap().to_vec(), vec![4, 5, 6]);
+}
+
 /// A profile the server refuses, as one is inside a graph capture window,
 /// must cost the observer its timing and nothing else: the kernel still runs,
 /// [`issued`](cubecl_server::logging::ExecutionObserver::issued) still

@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     device::HardwareIdentity,
-    execution::ServiceStream,
+    execution::{IssuedLaunch, LaunchMode, LaunchPurpose, ServiceStream},
     kernel::CubeKernel,
     logging::TimingRequest,
     memory_management::{MemoryAllocationMode, MemoryReport, MemoryScope},
@@ -832,6 +832,35 @@ impl Client {
     /// launch measured.
     pub fn compile_queued(&self) {
         self.device.submit(move |server| server.compile_queued());
+    }
+
+    /// Queue `kernel` to be compiled, without running it: it compiles in one batch with every
+    /// other queued kernel when this device next loads a kernel for a launch, or when asked to
+    /// ([`compile_queued`](Self::compile_queued)).
+    ///
+    /// For a caller that knows which kernels its next launches need: the first launch then
+    /// compiles them together, on as many threads as the configured compilation parallelism
+    /// allows, instead of each launch compiling its own in turn. A kernel already loaded or
+    /// queued is left alone. Nothing runs and no buffer is touched; a kernel that fails to
+    /// compile reports it when it is launched, as any queued kernel does.
+    ///
+    /// Unlike a `CompileOnly` override, this changes no mode: launches any thread issues
+    /// meanwhile, on this stream or another, run as usual.
+    pub fn queue_compile(&self, kernel: Box<dyn CubeKernel>) {
+        let stream_id = self.stream_id();
+        // Counted where it was issued, as a launch's kernels are.
+        let issued = IssuedLaunch::new(LaunchPurpose::issued());
+        self.device.submit(move |server| {
+            issued.run(|| unsafe {
+                server.launch(
+                    kernel,
+                    CubeCount::Static(1, 1, 1),
+                    KernelArguments::new(),
+                    stream_id,
+                    LaunchMode::Queue,
+                )
+            });
+        });
     }
 
     /// Record `work` into a graph on this client's stream, and hand back the graph and what
