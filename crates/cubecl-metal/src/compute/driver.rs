@@ -79,8 +79,8 @@ impl Driver for Metal {
     type LaunchArgs = MetalBindings;
     type Loaded = MetalCompiledKernel;
 
-    // A host write drains the stream and copies straight into the shared
-    // buffer, so the source is read in full before the call returns.
+    // A host write or read drains the stream and copies straight into or out
+    // of the shared buffer, so it is complete when the call returns.
     const HOST_COPY_IN_PLACE: bool = true;
 
     unsafe fn pinned_bytes(

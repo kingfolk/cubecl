@@ -1,6 +1,6 @@
-//! Host writes copied in place: the source is read in full before the write
-//! returns, so it is neither staged nor held, and still lands in order with
-//! the work around it.
+//! Host copies done in place: a write reads its source in full before it
+//! returns, so the source is neither staged nor held, and still lands in order
+//! with the work around it; a read lands in a heap buffer of its own.
 
 use cubecl_common::bytes::Bytes;
 use cubecl_core::server::Handle;
@@ -92,5 +92,30 @@ fn host_writes_keep_their_order_with_launches() {
             u32::from_bytes(&client.read_one_unchecked(after)),
             expect(&new, 2).as_slice()
         );
+    }
+}
+
+/// A read of many buffers at once, small and large, each just written by a
+/// launch, returns every one of them whole.
+#[test]
+fn host_reads_return_every_buffer_whole() {
+    let client = client();
+    let sizes = [1usize, 3, 64, 1000, 4096, 1 << 20];
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for (seed, &n) in sizes.iter().enumerate() {
+        let values = data(n, seed as u32);
+        let input = client.create_from_slice(u32::as_bytes(&values));
+        let output = client.empty(n * 4);
+        add(&client, &input, &output, n, 3);
+        inputs.push(values);
+        outputs.push(output);
+    }
+
+    let read = client.read(outputs).expect("read");
+    assert_eq!(read.len(), sizes.len());
+    for (bytes, values) in read.iter().zip(&inputs) {
+        let expected: Vec<u32> = values.iter().map(|v| v.wrapping_add(3)).collect();
+        assert_eq!(u32::from_bytes(bytes), expected.as_slice());
     }
 }

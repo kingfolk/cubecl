@@ -511,7 +511,14 @@ impl<'a, D: Driver> Command<'a, D> {
         descriptor: CopyDescriptor,
         stream_id: Option<StreamId>,
     ) -> Result<Bytes, IoError> {
-        let mut bytes = self.reserve_cpu(num_bytes(&descriptor), stream_id);
+        let size = num_bytes(&descriptor);
+        let mut bytes = match D::HOST_COPY_IN_PLACE {
+            // The copy is the host's own, done when it returns: pinned memory
+            // buys it nothing, and a heap buffer costs less than a reservation
+            // from the pool.
+            true => Bytes::from_bytes_vec(vec![0; size]),
+            false => self.reserve_cpu(size, stream_id),
+        };
         self.write_to_cpu(descriptor, &mut bytes, stream_id)?;
 
         Ok(bytes)

@@ -137,13 +137,15 @@ pub trait Driver: Sized {
     /// an environment switch — can leave a launch without its kernel.
     type Loaded;
 
-    /// Whether [`copy_to_device`](Self::copy_to_device) is done with its source
-    /// when it returns, as a host copy into memory the device shares is.
+    /// Whether [`copy_to_device`](Self::copy_to_device) and
+    /// [`copy_to_host`](Self::copy_to_host) are done when they return, as host
+    /// copies to and from memory the device shares are.
     ///
-    /// The source of such a driver's copy is handed over as it is: neither
+    /// The source of such a driver's write is handed over as it is: neither
     /// staged through pinned memory, which would only add a host copy, nor
     /// held until the stream is synchronized. A recording still stages and
-    /// holds it, since a replay reads it again.
+    /// holds it, since a replay reads it again. A read lands in a plain heap
+    /// buffer rather than one reserved from the pinned pool.
     const HOST_COPY_IN_PLACE: bool = false;
 
     /// Hand out `size` bytes of the pinned host allocation `binding` names,
