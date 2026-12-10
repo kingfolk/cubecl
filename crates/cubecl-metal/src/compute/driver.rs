@@ -55,7 +55,7 @@ impl DeviceStream for MetalStream {
     }
 
     fn fence(signal: QueueRef) -> MetalEvent {
-        signal.get().flush()
+        signal.get().fence()
     }
 }
 
