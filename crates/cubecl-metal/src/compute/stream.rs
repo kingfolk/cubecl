@@ -618,20 +618,27 @@ impl MetalQueue {
     ///
     /// The fault the wait reveals, when the stream failed at execution time.
     pub fn drain(&mut self) -> Result<(), ServerError> {
-        // Every command buffer the queue commits signals, so with no batch
-        // open the last signal covers them all: an idle stream is drained
-        // without an empty command buffer's round trip to the GPU — each of
-        // a read's copies drains the stream, and so does a write's whose
-        // destination pending work binds.
-        let event = match self.batch {
+        self.fence().sync_host()
+    }
+
+    /// An event signalled once everything submitted so far has run: the open
+    /// batch's, committed now, or with none open the last commit's.
+    ///
+    /// Every command buffer the queue commits signals, so with no batch open
+    /// the last signal covers them all: an idle stream is fenced without an
+    /// empty command buffer's round trip to the GPU. Each of a read's copies
+    /// drains the stream and the read then fences it, a sync fences it, and
+    /// so does a write whose destination pending work binds: on an idle
+    /// stream, none of them waits for the GPU.
+    pub fn fence(&mut self) -> MetalEvent {
+        match self.batch {
             Some(_) => self.flush(),
             None => MetalEvent::new(
                 self.shared_event.clone(),
                 self.event_counter,
                 self.fault.clone(),
             ),
-        };
-        event.sync_host()
+        }
     }
 
     /// Waits on a previously submitted command buffer if total queued ops
@@ -1000,7 +1007,9 @@ impl EventStreamBackend for MetalStreamBackend {
     }
 
     fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
-        stream.queue().flush()
+        // Another stream waits on this event: an idle stream needs no empty
+        // command buffer for it (see `MetalQueue::fence`).
+        stream.queue().fence()
     }
 
     fn handle_cursor(stream: &Self::Stream, handle: &BufferBinding) -> u64 {
