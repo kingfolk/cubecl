@@ -23,6 +23,8 @@ mod tests_host_write;
 mod tests_multistream;
 #[cfg(test)]
 mod tests_pipelining;
+#[cfg(test)]
+mod tests_profile_window;
 
 #[cfg(test)]
 mod tests {

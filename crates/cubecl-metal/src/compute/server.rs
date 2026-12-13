@@ -42,7 +42,7 @@ use cubecl_server::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLDevice};
+use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice};
 use std::sync::Arc;
 
 /// Metal compute server.
@@ -536,13 +536,16 @@ impl Server for MetalServer {
             .resolve(stream_id, [].into_iter())?
             .current()
             .reject_while_recording("start_profile")?;
-        // Drain prior work so the window only contains command buffers committed from here on.
-        if let Err(err) = future::block_on(self.sync(Vec::new(), stream_id)) {
-            log::warn!("{err}");
-        }
+        // Commit the open batch so the window only holds command buffers
+        // committed from here on. No wait: a window reads the GPU timestamps
+        // of its own command buffers, so work still running from before it
+        // opened does not widen it, and draining here would serialize every
+        // profiled region with the host.
         let mut streams = self.streams.resolve(stream_id, [].into_iter())?;
+        let mut queue = streams.current().queue();
+        queue.flush();
         let token = self.timestamps.start();
-        streams.current().queue().profile_windows.open(&token);
+        queue.profile_windows.open(&token);
         Ok(token)
     }
 
@@ -551,57 +554,41 @@ impl Server for MetalServer {
         stream_id: StreamId,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
-        // Flush the final batch and wait for GPU completion so timestamps are valid.
-        if let Err(err) = future::block_on(self.sync(Vec::new(), stream_id)) {
-            self.timestamps.failure(&err);
-        }
-
+        // Commit the final batch; the timestamps are read when the returned
+        // duration resolves, not here. Waiting here, as this did before,
+        // serialized every profiled region with the host: a caller that
+        // profiles each of its submissions measured an engine that never
+        // overlapped host and device work.
+        //
         // The window closes whatever the token says below: left open, it
         // would retain every later flush's command buffer — and a failed
         // profile is exactly when the token errors, since a failure anywhere
         // in the window lands in it.
         let buffers = match self.streams.resolve(stream_id, [].into_iter()) {
-            Ok(mut streams) => streams.current().queue().profile_windows.close(&token),
+            Ok(mut streams) => {
+                let mut queue = streams.current().queue();
+                queue.flush();
+                queue.profile_windows.close(&token)
+            }
             Err(err) => {
                 self.timestamps.abandon(token);
                 return Err(ProfileError::from(&err));
             }
         };
 
-        // Clear the token (propagates any recorded profiling error). Its system-time result
-        // is discarded in favor of GPU timestamps below.
+        // Clear the token (propagates any failure recorded so far, such as a
+        // launch that did not compile). Its system-time result is discarded in
+        // favor of GPU timestamps. A failure the device reports later is
+        // caught when the duration resolves, from the buffers' status.
         self.timestamps.stop(token)?;
 
-        // `sync()` waits on the stream's shared event, which can be signaled slightly before
-        // a command buffer reaches `Completed` status. `GPUStartTime`/`GPUEndTime` are only
-        // valid once completed, so wait explicitly before reading them.
-        for buffer in &buffers {
-            buffer.waitUntilCompleted();
-        }
-
-        // GPU wall-time of the window: latest end minus earliest start across the
-        // work-bearing command buffers. Empty window => zero, still device-timed.
-        let mut start_s = f64::INFINITY;
-        let mut end_s = f64::NEG_INFINITY;
-        for buffer in &buffers {
-            start_s = start_s.min(buffer.GPUStartTime());
-            end_s = end_s.max(buffer.GPUEndTime());
-        }
-
-        let span = if buffers.is_empty() {
-            Duration::ZERO
-        } else if !start_s.is_finite() || !end_s.is_finite() {
-            log::warn!(
-                "Metal device profiling read non-finite GPU timestamps (start={start_s}, end={end_s}); reporting zero"
-            );
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64((end_s - start_s).max(0.0))
-        };
-
-        let base = Instant::now();
-        let ticks = ProfileTicks::from_start_end(base, base + span);
-        Ok(ProfileDuration::new_device_time(async move { ticks }))
+        let buffers = WindowBuffers(buffers);
+        Ok(ProfileDuration::new_device_time_maybe(async move {
+            buffers.span().map(|span| {
+                let base = Instant::now();
+                ProfileTicks::from_start_end(base, base + span)
+            })
+        }))
     }
 
     fn abandon_profile(&mut self, stream_id: StreamId, token: ProfilingToken) {
@@ -646,5 +633,52 @@ impl ServerStorage for MetalServer {
         self.streams.ensure_written([&binding].into_iter())?;
         let mut command = self.command(stream_id, [&binding].into_iter())?;
         Ok(command.managed_resource(binding)?)
+    }
+}
+
+/// The command buffers a closed profile window committed, read when its
+/// duration resolves.
+struct WindowBuffers(Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>);
+
+// SAFETY: the resolving thread only waits on the buffers and reads their
+// status and GPU timestamps, which Metal allows from any thread once they are
+// committed; nothing encodes into them.
+unsafe impl Send for WindowBuffers {}
+
+impl WindowBuffers {
+    /// GPU wall time of the window: latest end minus earliest start across the
+    /// work-bearing command buffers, zero for an empty window. `None` when any
+    /// of them failed: failed work is not a measurement, and a zero would win
+    /// every comparison it enters.
+    fn span(&self) -> Option<Duration> {
+        // `GPUStartTime`/`GPUEndTime` are only valid once a buffer is
+        // completed; its completion handler may run, and the stream's event
+        // fire, slightly before that.
+        for buffer in &self.0 {
+            buffer.waitUntilCompleted();
+        }
+        if self
+            .0
+            .iter()
+            .any(|buffer| buffer.status() == MTLCommandBufferStatus::Error)
+        {
+            return None;
+        }
+        let mut start_s = f64::INFINITY;
+        let mut end_s = f64::NEG_INFINITY;
+        for buffer in &self.0 {
+            start_s = start_s.min(buffer.GPUStartTime());
+            end_s = end_s.max(buffer.GPUEndTime());
+        }
+        Some(if self.0.is_empty() {
+            Duration::ZERO
+        } else if !start_s.is_finite() || !end_s.is_finite() {
+            log::warn!(
+                "Metal device profiling read non-finite GPU timestamps (start={start_s}, end={end_s}); reporting zero"
+            );
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((end_s - start_s).max(0.0))
+        })
     }
 }
