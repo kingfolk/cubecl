@@ -375,6 +375,22 @@ mod tests {
         out[idx] = sum;
     }
 
+    #[cube(launch)]
+    fn sync_cube_rounds(out: &mut [u32], #[comptime] units: u32, #[comptime] rounds: u32) {
+        let mut mem = Shared::new_slice(units as usize);
+        let idx = UNIT_POS as usize;
+        mem[idx] = 0u32;
+        sync_cube();
+
+        for _ in 0..rounds {
+            let next = mem[(idx + 1) % units as usize];
+            sync_cube();
+            mem[idx] = next + 1;
+            sync_cube();
+        }
+        out[idx] = mem[idx];
+    }
+
     // Reads an input into shared memory at a computed (non-identity) index, then reads it
     // back. If shared memory is reserved from the same pool as the input binding, the two
     // alias and `mem[j] = input[i]` corrupts the input in place.
@@ -441,6 +457,33 @@ mod tests {
         let bytes = client.read_one_unchecked(out);
         let actual = u32::from_bytes(&bytes);
         assert_eq!(actual, &[0xDEADBEEF; 4]);
+    }
+
+    // The units never all run at the same time, so each barrier waits for the scheduler. Units that
+    // only spin would make every barrier last for whole time slices.
+    #[test]
+    fn test_sync_cube_with_more_units_than_cores() {
+        const ROUNDS: u32 = 500;
+        let client = TestRuntime::client(&Default::default());
+        let units = 2 * client.properties().hardware.max_units_per_cube;
+        let out = client.empty(units as usize * core::mem::size_of::<u32>());
+
+        unsafe {
+            sync_cube_rounds::launch(
+                &client,
+                CubeCount::new_single(),
+                CubeDim::new_1d(units),
+                BufferArg::from_raw_parts(out.clone(), units as usize),
+                units,
+                ROUNDS,
+            )
+        }
+
+        let bytes = client.read_one_unchecked(out);
+        assert_eq!(
+            u32::from_bytes(&bytes),
+            vec![ROUNDS; units as usize].as_slice()
+        );
     }
 
     #[test]

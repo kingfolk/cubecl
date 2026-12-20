@@ -1,62 +1,40 @@
 //! CPU cube synchronization.
 
-use crate::{
-    cpu::{
-        entrypoint::runtime_arg,
-        ordered_atomic::{atomic_fetch_add_acq_rel, atomic_load_acquire, atomic_store_release},
-    },
-    prelude::*,
-};
+use crate::{cpu::entrypoint::runtime_arg, prelude::*, shared::builtin_values::constant};
 use cubecl_core::{
-    ir::dialect::synchronization::{SyncOp, SyncScope},
+    ir::{
+        HasSideEffects,
+        dialect::synchronization::{SyncOp, SyncScope},
+        interfaces::side_effects::{MemoryEffect, MemoryEffectsOp, MemoryScope},
+    },
     prelude::*,
 };
 use pliron::dict_key;
 
 dict_key!(
-    /// Kernel argument for the cube barrier state.
+    /// Kernel argument for the cube barrier.
     ATTR_SYNC_CUBE_STATE,
     "sync_cube_state"
 );
 
-/// Number of barrier counters required per launch.
-pub const SYNC_CUBE_STATE_LEN: usize = 2;
-
-/// Units that reached the barrier.
-const ARRIVED: u32 = 0;
-/// Units that left the barrier.
-const EXITED: u32 = 1;
-
-#[cube_op(name = "cpu.spin_loop_hint")]
+/// Calls the cube barrier of the launch, a [`CubeBarrier`](super::jit::cube_barrier::CubeBarrier).
+/// Returns once every unit of the cube has called it.
+#[cube_op(name = "cpu.cube_barrier")]
 #[result_ty(none)]
-pub struct SpinLoopHintOp {}
-
-#[cube]
-fn spin_loop() {
-    intrinsic!(|scope| {
-        let op = SpinLoopHintOp::new(scope.ctx_mut());
-        scope.register(&op);
-    })
+#[op_traits(HasSideEffects)]
+pub struct CubeBarrierOp {
+    pub barrier: Value,
+    pub units: Value,
 }
 
-/// Synchronizes all units and makes prior writes visible across the cube.
-/// Counters must start at zero and return to zero after each barrier.
-#[cube]
-fn cube_barrier(arrived: &Atomic<u32>, exited: &Atomic<u32>, #[comptime] units: u32) {
-    while atomic_load_acquire(exited) != 0 {
-        spin_loop();
-    }
-
-    atomic_fetch_add_acq_rel(arrived, 1);
-
-    while atomic_load_acquire(arrived) < units {
-        spin_loop();
-    }
-
-    // Arrival counters must reset before units can enter the next barrier.
-    if atomic_fetch_add_acq_rel(exited, 1) + 1 == units {
-        atomic_store_release(arrived, 0);
-        atomic_store_release(exited, 0);
+#[op_interface_impl]
+impl MemoryEffectsOp for CubeBarrierOp {
+    fn memory_effects(&self, _ctx: &Context) -> Vec<MemoryEffect> {
+        let scope = MemoryScope::Global | MemoryScope::Shared;
+        vec![
+            MemoryEffect::MakeAvailable(scope.into()),
+            MemoryEffect::MakeVisible(scope.into()),
+        ]
     }
 }
 
@@ -70,10 +48,10 @@ pub fn lower_sync_cube(scope: &Scope, op: Ptr<Operation>) {
         .num_elems();
 
     if units > 1 {
-        let state = runtime_arg(ctx, func, &ATTR_SYNC_CUBE_STATE);
-        let arrived = counter(scope, state, ARRIVED);
-        let exited = counter(scope, state, EXITED);
-        cube_barrier::expand(scope, &arrived.into(), &exited.into(), units);
+        let barrier = runtime_arg(ctx, func, &ATTR_SYNC_CUBE_STATE);
+        let units = constant::expand(scope, units).value(scope);
+        let op = CubeBarrierOp::new(scope.ctx_mut(), barrier, units);
+        scope.register(&op);
     }
 }
 
@@ -83,18 +61,6 @@ pub fn uses_cube_barrier(ctx: &Context, op: Ptr<Operation>) -> bool {
         *found |= sync.scope(ctx).0 >= SyncScope::Cube;
     });
     found
-}
-
-fn counter(scope: &Scope, state: Value, index: u32) -> Value {
-    let u32_ty = IntegerType::get(scope.ctx(), 32, Signedness::Signless).into();
-    let gep = llvm::GetElementPtrOp::new(
-        scope.ctx_mut(),
-        state,
-        vec![llvm::GepIndex::Constant(index)],
-        u32_ty,
-    );
-    scope.register(&gep);
-    gep.get_result(scope.ctx())
 }
 
 fn enclosing_func(ctx: &Context, op: Ptr<Operation>) -> FuncOp {
