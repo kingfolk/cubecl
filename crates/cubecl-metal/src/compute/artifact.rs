@@ -48,6 +48,19 @@ impl MetalArtifactCompiler {
     pub(crate) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.device
     }
+
+    pub(crate) fn archive_enabled() -> bool {
+        #[cfg(feature = "persistence")]
+        {
+            use cubecl_server::config::RuntimeConfig;
+            let config = cubecl_server::config::CubeClRuntimeConfig::get();
+            config.compilation.cache && config.compilation.metal_binary_archive
+        }
+        #[cfg(not(feature = "persistence"))]
+        {
+            false
+        }
+    }
 }
 
 /// MSL ready for the driver to build a library from, with what launching it
@@ -61,6 +74,9 @@ pub struct MslCacheEntry {
     /// defaulted for entries persisted before the field existed.
     #[serde(default)]
     pub io: Option<Vec<BufferIOAttr>>,
+    /// Optional device-built pipeline archive; MSL remains the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_archive: Option<serde_bytes::ByteBuf>,
 }
 
 /// MSL, and the pipeline finalizing built from it.
@@ -122,13 +138,15 @@ impl ArtifactCompiler for MetalArtifactCompiler {
         mut lowered: Self::Lowered,
     ) -> Result<MetalArtifact, LaunchError> {
         let cube_dim = lowered.cube_dim;
-        let entry = MslCacheEntry {
+        let mut entry = MslCacheEntry {
             io: lowered.io.take(),
             entrypoint_name: lowered.entrypoint_name,
             cube_dim: (cube_dim.x, cube_dim.y, cube_dim.z),
             source: lowered.source,
+            binary_archive: None,
         };
-        let pipeline = self.build(&entry)?;
+        let (pipeline, archive) = self.build_entry(&entry, true)?;
+        entry.binary_archive = archive;
         Ok(MetalArtifact {
             entry,
             pipeline: Some(pipeline),
@@ -139,13 +157,30 @@ impl ArtifactCompiler for MetalArtifactCompiler {
 impl MetalArtifactCompiler {
     /// Has the device build `entry`'s library and pipeline.
     pub fn build(&self, entry: &MslCacheEntry) -> Result<MetalCompiledKernel, CompilationError> {
+        self.build_entry(entry, false).map(|(pipeline, _)| pipeline)
+    }
+
+    fn build_entry(
+        &self,
+        entry: &MslCacheEntry,
+        populate_archive: bool,
+    ) -> Result<(MetalCompiledKernel, Option<serde_bytes::ByteBuf>), CompilationError> {
         let cube_dim = entry.cube_dim.into();
-        let pipeline = self.create_pipeline(&entry.source, &entry.entrypoint_name, cube_dim)?;
-        Ok(MetalCompiledKernel {
-            pipeline,
+        let (pipeline, archive) = self.create_pipeline(
+            &entry.source,
+            &entry.entrypoint_name,
             cube_dim,
-            io: entry.io.clone().map(std::sync::Arc::from),
-        })
+            entry.binary_archive.as_ref().map(|bytes| bytes.as_ref()),
+            populate_archive,
+        )?;
+        Ok((
+            MetalCompiledKernel {
+                pipeline,
+                cube_dim,
+                io: entry.io.clone().map(std::sync::Arc::from),
+            },
+            archive,
+        ))
     }
 
     /// Creates a compute pipeline from MSL source code.
@@ -154,7 +189,15 @@ impl MetalArtifactCompiler {
         source: &str,
         entrypoint_name: &str,
         cube_dim: CubeDim,
-    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
+        cached_archive: Option<&[u8]>,
+        populate_archive: bool,
+    ) -> Result<
+        (
+            Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+            Option<serde_bytes::ByteBuf>,
+        ),
+        CompilationError,
+    > {
         use objc2_metal::MTLDevice;
 
         let source_ns = NSString::from_str(source);
@@ -188,20 +231,43 @@ impl MetalArtifactCompiler {
         let descriptor = MTLComputePipelineDescriptor::new();
         descriptor.setComputeFunction(Some(&function));
         descriptor.setSupportIndirectCommandBuffers(true);
-        let pipeline = self
-            .device
-            .newComputePipelineStateWithDescriptor_options_reflection_error(
-                &descriptor,
-                MTLPipelineOption::None,
+        #[cfg(feature = "persistence")]
+        let archived = if Self::archive_enabled() {
+            if let Some(bytes) = cached_archive {
+                super::binary_archive::load(&self.device, &descriptor, bytes)
+                    .map(|pipeline| (pipeline, None))
+            } else if populate_archive {
+                super::binary_archive::build(&self.device, &descriptor)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "persistence"))]
+        let archived = {
+            let _ = (cached_archive, populate_archive);
+            None
+        };
+        let (pipeline, archive) = match archived {
+            Some(pipeline) => pipeline,
+            None => (
+                self.device
+                    .newComputePipelineStateWithDescriptor_options_reflection_error(
+                        &descriptor,
+                        MTLPipelineOption::None,
+                        None,
+                    )
+                    .map_err(|err| CompilationError::Generic {
+                        reason: format!(
+                            "Failed to create compute pipeline: {:?}",
+                            err.localizedDescription()
+                        ),
+                        backtrace: BackTrace::capture(),
+                    })?,
                 None,
-            )
-            .map_err(|err| CompilationError::Generic {
-                reason: format!(
-                    "Failed to create compute pipeline: {:?}",
-                    err.localizedDescription()
-                ),
-                backtrace: BackTrace::capture(),
-            })?;
+            ),
+        };
 
         // A kernel's register and shared-memory use can cap its threadgroup size below the
         // device limit; exceeding it fails the dispatch on the GPU, so reject it at compile time.
@@ -218,6 +284,6 @@ impl MetalArtifactCompiler {
             });
         }
 
-        Ok(pipeline)
+        Ok((pipeline, archive))
     }
 }
