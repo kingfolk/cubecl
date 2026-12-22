@@ -1,4 +1,6 @@
 pub(crate) mod artifact;
+#[cfg(feature = "persistence")]
+mod binary_archive;
 pub(crate) mod capture;
 pub mod context;
 pub(crate) mod driver;

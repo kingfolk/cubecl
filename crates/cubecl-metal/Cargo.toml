@@ -14,7 +14,7 @@ version.workspace = true
 [features]
 default = ["std"]
 pliron-dump = ["cubecl-cpp/pliron-dump"]
-persistence = ["cubecl-server/persistence"]
+persistence = ["cubecl-server/persistence", "dep:tempfile"]
 std = [
     "cubecl-server/std",
     "cubecl-common/std",
@@ -40,6 +40,7 @@ hashbrown = { workspace = true }
 bytemuck = { workspace = true }
 half = { workspace = true }
 serde = { workspace = true }
+serde_bytes = { workspace = true }
 
 # Metal bindings only exist on Apple platforms. Keeping them in a target table
 # means other platforms never even download them, so workspace-wide builds and
@@ -49,6 +50,7 @@ objc2 = "0.6"
 objc2-metal = { version = "0.3", features = ["block2", "MTLLibrary", "objc2-core-foundation"] }
 objc2-foundation = "0.3"
 block2 = "0.6"
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 cubecl-core = { workspace = true, default-features = true, features = ["export_tests"] }

@@ -20,6 +20,12 @@ pub struct CompilationConfig {
     #[serde(default)]
     #[cfg(persistence)]
     pub cache: bool,
+    /// Persist Metal's compiled pipeline binary archives alongside cached MSL.
+    /// Requires `cache` and a Metal runtime built with persistence. Archive
+    /// failures fall back to the driver compiling the pipeline from MSL.
+    #[serde(default)]
+    #[cfg(persistence)]
+    pub metal_binary_archive: bool,
     /// Controls whether kernel launches enforce bounds checks.
     #[serde(default)]
     pub check_mode: BoundsCheckMode,
@@ -101,6 +107,8 @@ impl Default for CompilationConfig {
             logger: Default::default(),
             #[cfg(persistence)]
             cache: Default::default(),
+            #[cfg(persistence)]
+            metal_binary_archive: Default::default(),
             check_mode: Default::default(),
             f16_evaluation: Default::default(),
             #[cfg(feature = "std")]

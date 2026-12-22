@@ -40,8 +40,8 @@ impl MetalCompiledKernel {
 #[derive(Debug)]
 pub(crate) struct MetalPipelines {
     compiler: MetalArtifactCompiler,
-    /// MSL kept between runs, which saves the compilation to MSL; the
-    /// driver still builds the library from it.
+    /// MSL kept between runs; the optional pipeline archive also avoids
+    /// the driver's pipeline compilation when it hits.
     msl_store: ArtifactStore<MslCacheEntry>,
 }
 
@@ -52,10 +52,17 @@ impl MetalPipelines {
         // name is what keeps a bundle shipped across machines from serving
         // sources built for another GPU.
         let device_key = compiler.device().name().to_string();
+        // Keep the opt-in archive cache apart from plain cached MSL so an
+        // existing MSL-only entry does not prevent creation of the archive.
+        let fingerprint = if MetalArtifactCompiler::archive_enabled() {
+            format!("msl_archive_v1_{device_key}")
+        } else {
+            format!("msl_{device_key}")
+        };
 
         Self {
             compiler,
-            msl_store: ArtifactStore::new(ArtifactRoot::Metal, format!("msl_{device_key}")),
+            msl_store: ArtifactStore::new(ArtifactRoot::Metal, fingerprint),
         }
     }
 }

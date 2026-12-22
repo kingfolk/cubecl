@@ -1389,6 +1389,8 @@ dependencies = [
  "objc2-metal",
  "paste",
  "serde",
+ "serde_bytes",
+ "tempfile",
  "test-log",
 ]
 

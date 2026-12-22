@@ -68,6 +68,20 @@ logger = { level = "minimal", stdout = true }
 
 The `[compilation]` section manages logging and caching for kernel compilation.
 
+**Metal binary archives** (opt-in, requires the `persistence` feature):
+`metal_binary_archive = true` with `cache = true` stores a device-compiled
+pipeline archive alongside MSL for each kernel. Subsequent processes load the
+archive with the original MSL and pipeline descriptor. An incompatible or
+missing archive falls back to the ordinary driver compilation. This uses a
+separate cache namespace from MSL-only caching. The first process also pays
+for archive creation and serialization.
+
+```toml
+[compilation]
+cache = true
+metal_binary_archive = true
+```
+
 **Log Levels:**
 
 - `disabled`: No logs.
