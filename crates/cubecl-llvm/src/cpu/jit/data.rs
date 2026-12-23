@@ -1,22 +1,18 @@
-use crate::cpu::synchronization::SYNC_CUBE_STATE_LEN;
-use std::{
-    ffi::c_void,
-    sync::{Arc, atomic::AtomicU32},
-};
+use super::cube_barrier::CubeBarrier;
+use std::{ffi::c_void, sync::Arc};
 
 /// Resources shared by all units of a launch.
 #[derive(Default)]
 pub struct SharedData {
     pub buffer_ptrs: Vec<*mut c_void>,
     pub metadata: Vec<u64>,
-    /// Shared barrier counters, initialized to zero.
-    pub sync_cube_state: [AtomicU32; SYNC_CUBE_STATE_LEN],
+    pub cube_barrier: CubeBarrier,
     /// Keeps buffer storage alive until the launch completes.
     pub keepalive: Vec<Box<dyn std::any::Any + Send>>,
 }
 
-/// SAFETY: Buffer and shared memory storage outlive the launch. Barrier counters are
-/// atomic, and `keepalive` contents are only dropped, never accessed concurrently.
+/// SAFETY: Buffer and shared memory storage outlive the launch. The barrier is
+/// `Sync`, and `keepalive` contents are only dropped, never accessed concurrently.
 unsafe impl Send for SharedData {}
 unsafe impl Sync for SharedData {}
 
@@ -38,7 +34,7 @@ impl PlironData {
             shared: Arc::new(SharedData {
                 buffer_ptrs,
                 metadata,
-                sync_cube_state: Default::default(),
+                cube_barrier: CubeBarrier::default(),
                 keepalive,
             }),
             builtins: [cube_count[0], cube_count[1], cube_count[2], 0, 0, 0],
